@@ -1,0 +1,104 @@
+name: remind
+# Время по UTC: запуск за полчаса до срока (летом и зимой это разный час), программа сама ждёт 10:00. Остальные запуски запасные, второй раз за день сообщение не уходит.
+on:
+  schedule:
+    - cron: '30 16 * * *'
+    - cron: '30 17 * * *'
+    - cron: '10 18 * * *'
+    - cron: '37 19 * * *'
+    - cron: '7 22 * * *'
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: remind
+jobs:
+  remind:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -c "import cryptography" 2>/dev/null || pip install -q --break-system-packages cryptography
+      - env:
+          KOSHELEK: ${{ secrets.KOSHELEK }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          cat > /tmp/remind.py <<'PY'
+          # Раз в день: если по плану сегодня платёж и он ещё не оплачен, написать в Telegram. Работает на GitHub, ноутбук не нужен.
+          # Все данные приходят зашифрованными (p.bin — план и остатки, e.txt — правки со страницы), ключ лежит в секрете хранилища. В журнал запуска, который виден всем, никакие данные не печатаются.
+          import base64, calendar, datetime as dt, gzip, json, os, time, urllib.error, urllib.parse, urllib.request
+          M = 'янв фев мар апр мая июн июл авг сен окт ноя дек'.split()
+          def money(v): s = f'{abs(v):,.2f}'.replace(',', ' ').removesuffix('.00'); return ('-' if v < 0 else '') + s + '$'
+          def nice(d): return f'{int(d[8:10])} {M[int(d[5:7]) - 1]}'
+
+          def due_on(plan, edits, day):
+              """Неоплаченные платежи плана с датой day (расходы): те же правила, что expand() и S.edits на странице."""
+              val = lambda pre: {k[len(pre):]: v[1] for k, v in edits.items() if k.startswith(pre) and v[1] is not None}
+              ed = dict(plan['auto']); ed.update({k: e for k, e in val('edits|').items() if not (plan['auto'].get(k) or {}).get('paid') or 'paid' in e}); D = dt.date.fromisoformat(day); out = []
+              for t in plan['templates'] + list(val('extra|').values()):
+                  if t.get('income') or t.get('quiet'): continue      # quiet — мелкие подписки списываются сами
+                  dues = [t['once']] if t.get('once') else []
+                  if not dues:
+                      for n in range(-2, 3): y, m = divmod(D.year * 12 + D.month - 1 + n, 12); dues.append(dt.date(y, m + 1, min(t['day'], calendar.monthrange(y, m + 1)[1])).isoformat())
+                  for due in dues:
+                      e = ed.get(f"{t['id']}|{due[:7]}") or {}
+                      if e.get('skipped') or e.get('paid') or (t.get('first') and due < t['first']) or (t.get('last') and due > t['last']) or (e.get('date') or due) != day: continue
+                      if plan.get('track') and due < plan['track'] and not e.get('date'): continue
+                      out.append(dict(name=t['name'], amount=t['amount'] if e.get('amount') is None else e['amount'], acc=plan['pay'][bool(t.get('v'))]))
+              return sorted(out, key=lambda p: -p['amount'])
+
+          def balance(plan, edits, i):
+              a = next((x for x in plan['accounts'] if x['id'] == i), None)
+              if not a: return None
+              f = (edits.get('fix|' + i) or [0, None])[1]; at = a.get('at') or a.get('set') or a.get('old')
+              return dict(name=a['name'], v=f['v'], at=f.get('on') or at) if f and (f.get('at') or None) == (at or None) else dict(name=a['name'], v=a['bal'], at=at)
+
+          def message(plan, edits, day):
+              p = due_on(plan, edits, day)
+              if not p: return ''
+              o = [f"Сегодня платёж: {p[0]['name']}, {money(p[0]['amount'])}."] if len(p) == 1 else ['Сегодня платежи:'] + [f"{x['name']}, {money(x['amount'])}" for x in p]
+              for acc in dict.fromkeys(x['acc'] for x in p):
+                  b = balance(plan, edits, acc); need = sum(x['amount'] for x in p if x['acc'] == acc)
+                  if not b: continue
+                  left = round(b['v'] - need, 2); at = b['at'] if isinstance(b['at'], str) else ''; when = f" (на {nice(at)}{', ' + at[11:16] if len(at) > 15 else ''})" if at else ''
+                  o.append(f"На {b['name']} {money(b['v'])}{when}: " + (f'хватает, останется {money(left)}.' if left >= 0 else f'не хватает {money(-left)}.'))
+                  if left < 0:
+                      g = [balance(plan, edits, i) for i in plan['cash'][acc]]; g = [x for x in g if x and x['v'] > 1]
+                      if g: o.append('Можно вывести: ' + ', '.join(f"{x['name']} {money(x['v'])}" for x in g) + '.')
+              return '\n'.join(o)
+
+          def next_due(plan, edits, day, n=40):
+              for i in range(1, n):
+                  d = (dt.date.fromisoformat(day) + dt.timedelta(i)).isoformat(); p = due_on(plan, edits, d)
+                  if p: return f"Ближайший: {nice(d)}, {', '.join(x['name'] + ' ' + money(x['amount']) for x in p)}."
+              return ''
+
+          def main():
+              from zoneinfo import ZoneInfo
+              from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+              if not os.environ.get('KOSHELEK'): return print('секрет не задан')
+              c = json.loads(base64.b64decode(os.environ['KOSHELEK'])); key = base64.urlsafe_b64decode(c['k'] + '=' * (-len(c['k']) % 4))
+              def unseal(s): b = base64.b64decode(s); return json.loads(gzip.decompress(AESGCM(key).decrypt(b[:12], b[12:], None)))
+              repo = os.environ['GITHUB_REPOSITORY']; plan = unseal(open('p.bin').read().split('\n')[1]); now = dt.datetime.now(ZoneInfo(plan['tz'])); day = now.date().isoformat(); wait = (now.replace(hour=10, minute=0, second=0, microsecond=0) - now).total_seconds()
+              if 0 < wait <= 2700 and os.environ.get('GITHUB_EVENT_NAME') == 'schedule': time.sleep(wait + 2); now = dt.datetime.now(ZoneInfo(plan['tz']))      # GitHub запускает не минута в минуту: пришли заранее — ждём ровно 10:00
+              def api(m, fn, body=None):
+                  q = urllib.request.Request(f'https://api.github.com/repos/{repo}/contents/{fn}' + ('?ref=edits' if m == 'GET' else ''), method=m, data=json.dumps(body).encode() if body else None, headers={'Authorization': 'Bearer ' + os.environ['GITHUB_TOKEN'], 'Accept': 'application/vnd.github+json'})
+                  try: return json.load(urllib.request.urlopen(q, timeout=20))
+                  except urllib.error.HTTPError as x:
+                      if x.code == 404 and m == 'GET': return None
+                      raise SystemExit(f'GitHub {x.code}') from None
+              def tg(t):
+                  try: urllib.request.urlopen(f"https://api.telegram.org/bot{c['token']}/sendMessage", urllib.parse.urlencode(dict(chat_id=c['chat'], text=t)).encode(), timeout=20).read()
+                  except Exception as x: raise SystemExit(f'Telegram: {type(x).__name__}') from None      # без текста ошибки: в нём адрес с ключом бота
+              r = api('GET', 'e.txt'); edits = unseal(r['content'])['e'] if r else {}
+              s = api('GET', 'sent.txt'); st = json.loads(base64.b64decode(s['content'])) if s else {}; did = []
+              if not st.get('hello'): tg('Напоминания включены и работают без ноутбука: в день платежа, в 10 утра. ' + next_due(plan, edits, day)); st['hello'] = day; did.append('hello')
+              if 10 <= now.hour < 22 and st.get('day') != day:
+                  t = message(plan, edits, day)
+                  if t: tg(t); st['day'] = day; did.append('sent')
+              if did: who = dict(name='site', email='site@localhost'); api('PUT', 'sent.txt', dict(message='s', branch='edits', content=base64.b64encode(json.dumps(st).encode()).decode(), committer=who, author=who, **({'sha': s['sha']} if s else {})))
+              print('готово', *did)
+          if __name__ == '__main__': main()
+          PY
+          python3 /tmp/remind.py
