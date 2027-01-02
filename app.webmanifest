@@ -1,0 +1,16 @@
+{
+  "name": "Мой кошелёк",
+  "short_name": "Кошелёк",
+  "lang": "ru",
+  "id": "/koshelek/",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#061025",
+  "theme_color": "#1a1b1f",
+  "icons": [
+    { "src": "ring-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "ring-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "ring-mask.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}
